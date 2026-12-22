@@ -22,7 +22,7 @@ def default_asset_root() -> Path:
 
 def setup_sys_path() -> Path:
     """Ensure all nh.blender subpackages are importable inside Blender Python."""
-    for sub in ("common", "arch", "map", "foliage", "stage", "slicer", "character"):
+    for sub in ("common", "arch", "map", "foliage", "stage", "slicer"):
         p = str(REPO_ROOT / sub)
         if p not in sys.path:
             sys.path.insert(0, p)
