@@ -127,10 +127,10 @@ def voxelize_mesh(
     if z_hi <= z_lo:
         z_hi = z_lo + h
 
-    ix0 = math.floor(float(vmin[0]) * scale) - 1
-    ix1 = math.ceil(float(vmax[0]) * scale) + 1
-    iy0 = math.floor(float(vmin[1]) * scale) - 1
-    iy1 = math.ceil(float(vmax[1]) * scale) + 1
+    ix0 = min(0, math.floor(float(vmin[0]) * scale) - 1)
+    ix1 = max(1, math.ceil(float(vmax[0]) * scale) + 1)
+    iy0 = min(0, math.floor(float(vmin[1]) * scale) - 1)
+    iy1 = max(1, math.ceil(float(vmax[1]) * scale) + 1)
     iz0 = math.floor(z_lo * scale)
     iz1 = math.ceil(z_hi * scale)
 
@@ -229,13 +229,14 @@ def voxelize_mesh(
         hit_pt[0, H // 2, W // 2] = verts[tris[0, 0]]
         hit_nrm[0, H // 2, W // 2] = (0.0, 0.0, 1.0)
 
-    # Tightly trim empty outer X, Y, Z margins
+    # Tightly trim empty outer X, Y, Z margins, but never trim past origin (0, 0)
+    # because Soluna spritebundle.lua interprets negative x/y anchors as fractional ratios!
     kz = np.where(occ.any(axis=(1, 2)))[0]
     ky = np.where(occ.any(axis=(0, 2)))[0]
     kx = np.where(occ.any(axis=(0, 1)))[0]
     z_a, z_b = int(kz[0]), int(kz[-1]) + 1
-    y_a, y_b = int(ky[0]), int(ky[-1]) + 1
-    x_a, x_b = int(kx[0]), int(kx[-1]) + 1
+    y_a, y_b = min(int(ky[0]), max(0, -iy0)), int(ky[-1]) + 1
+    x_a, x_b = min(int(kx[0]), max(0, -ix0)), int(kx[-1]) + 1
 
     occ = occ[z_a:z_b, y_a:y_b, x_a:x_b]
     hit_face = hit_face[z_a:z_b, y_a:y_b, x_a:x_b]
