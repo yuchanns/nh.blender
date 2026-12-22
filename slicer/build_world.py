@@ -588,7 +588,15 @@ def build_ground_atlas(out_dir: Path) -> list[str]:
 
         nrm_u8 = np.zeros((S, S, 4), dtype=np.uint8)
         nrm_u8[..., 0:3] = np.clip(np.rint((nrm + 1.0) * 127.5), 0, 255).astype(np.uint8)
-        nrm_u8[..., 3] = 255
+        v_in = (alb_u8[..., 0:3].astype(np.float32) / 255.0).max(axis=-1)
+        ref_v = np.full((S, S), 0.66, dtype=np.float32)
+        for mid in range(1, 12):
+            m_all = mat_id == mid
+            if not m_all.any():
+                continue
+            m_hi = m_all & (v_in >= 0.30)
+            ref_v[m_all] = float(np.median(v_in[m_hi if m_hi.any() else m_all]))
+        nrm_u8[..., 3] = np.clip(np.rint(ref_v * 255.0), 13, 255).astype(np.uint8)
 
         # Periodic wrap padding of P pixels on all 4 sides -> ZERO edge bleed!
         alb_pad = np.pad(alb_u8, ((P, P), (P, P), (0, 0)), mode="wrap")

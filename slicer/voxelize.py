@@ -325,6 +325,18 @@ def voxelize_mesh(
     nrm_unit = np.where(nlen > 1e-6, nrm_grid / np.maximum(nlen, 1e-6), np.array([0.0, 0.0, 1.0], dtype=np.float32))
     nrm_unit[..., 1] *= -1.0
 
+    # Compute per-material median HSV value (ref_v) for odd.a (matching lit.glsl & pack_stage_occ.py).
+    # Always >= 13/255 (~0.051 > 0.01) on occupied voxels so odd.a doubles cleanly as occupancy + ref_v.
+    v_in = (np.clip(np.rint(rgb_grid), 0, 255).astype(np.float32) / 255.0).max(axis=-1)
+    ref_v = np.full((N, H, W), 0.66, dtype=np.float32)
+    for mid in range(1, 12):
+        m_all = occ & (mat_grid == mid)
+        if not m_all.any():
+            continue
+        m_hi = m_all & (v_in >= 0.30)
+        ref_v[m_all] = float(np.median(v_in[m_hi if m_hi.any() else m_all]))
+    ref_u8 = np.clip(np.rint(ref_v * 255.0), 13, 255).astype(np.uint8)
+
     # Pack into 1-row Soluna slice strip: (H, N * W * 2, 4) uint8
     strip = np.zeros((H, N * W * 2, 4), dtype=np.uint8)
     rgb_u8 = np.clip(np.rint(rgb_grid), 0, 255).astype(np.uint8)
@@ -336,6 +348,7 @@ def voxelize_mesh(
         x0 = k * W * 2
         if not sl_occ.any():
             # Invisible 2x1 sentinel so stbrp/spritebundle never trims slice to 0x0
+            # (alpha=1 -> 1/255 = 0.0039 < 0.01, rejected by slice_fs occupancy test)
             strip[0, x0, 3] = 1
             strip[0, x0 + 1, 3] = 1
             continue
@@ -345,7 +358,7 @@ def voxelize_mesh(
         strip[ys, even_x, 0:3] = rgb_u8[k, ys, xs]
         strip[ys, even_x, 3] = alb_a[k, ys, xs]
         strip[ys, odd_x, 0:3] = nrm_u8[k, ys, xs]
-        strip[ys, odd_x, 3] = occ_alpha
+        strip[ys, odd_x, 3] = ref_u8[k, ys, xs]
 
     return SliceResult(
         name=name,
