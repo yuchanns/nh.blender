@@ -514,24 +514,32 @@ def build_ground_atlas(out_dir: Path) -> list[str]:
     rgb_w, nrm_w = tex.ground_tile_from_texture("timber_wood", S, rot90=1, bump=0.85)
     w_mean = tex.bank().get("timber_wood").mean_rgb
     rgb_t = np.zeros((S, S, 3), dtype=np.float32)
+    nrm_t = np.zeros((S, S, 3), dtype=np.float32)
     plank_mats = ("honey", "sand", "ochre")
     band_h = S / 3.0
     for pi_idx, pm in enumerate(plank_mats):
         r0 = int(round(pi_idx * band_h))
         r1 = int(round((pi_idx + 1) * band_h))
         sw = sv8.PIGMENTS[rp.INDEX[pm]].astype(np.float32)
-        shifted = np.roll(rgb_w[r0:r1, :], pi_idx * 41, axis=1)
-        rgb_t[r0:r1, :] = np.clip(shifted / np.maximum(w_mean[None, None, :], 12.0) * sw[None, None, :], 0.0, 255.0)
+        shifted_rgb = np.roll(rgb_w[r0:r1, :], pi_idx * 41, axis=1)
+        rgb_t[r0:r1, :] = np.clip(shifted_rgb / np.maximum(w_mean[None, None, :], 12.0) * sw[None, None, :], 0.0, 255.0)
+        nrm_t[r0:r1, :] = np.roll(nrm_w[r0:r1, :], pi_idx * 41, axis=1)
     plank_seam = np.zeros((S, S), dtype=bool)
     for pi_idx in range(3):
         ry = int(round(pi_idx * band_h))
         plank_seam[ry : min(S, ry + 2), :] = True
-    plank_seam[0 : int(round(band_h)), 28:30] = True
-    plank_seam[int(round(band_h)) : int(round(2 * band_h)), 88:90] = True
-    plank_seam[int(round(2 * band_h)) : S, 54:56] = True
+        nrm_t[ry, :, 1] = -0.32
+        if ry + 1 < S:
+            nrm_t[ry + 1, :, 1] = 0.32
+    for r0_j, r1_j, cx in (
+        (0, int(round(band_h)), 28),
+        (int(round(band_h)), int(round(2 * band_h)), 88),
+        (int(round(2 * band_h)), S, 54),
+    ):
+        plank_seam[r0_j:r1_j, cx : cx + 2] = True
+        nrm_t[r0_j:r1_j, cx, 0] = 0.32
+        nrm_t[r0_j:r1_j, cx + 1, 0] = -0.32
     rgb_t[plank_seam] *= 0.68
-    nrm_t = nrm_w.copy()
-    nrm_t[plank_seam, 1] = -0.35
     nrm_t /= np.maximum(np.linalg.norm(nrm_t, axis=-1, keepdims=True), 1e-6)
     tiles_data.append(("floor_timber", rgb_t, np.full((S, S), MAT_WOOD, np.uint8), nrm_t))
 

@@ -418,7 +418,8 @@ def ground_tile_from_texture(
         gx = np.roll(np.roll(gx, sy, axis=0), sx, axis=1)
         gy = np.roll(np.roll(gy, sy, axis=0), sx, axis=1)
     rgb = np.clip(rgb * np.array(tint, dtype=np.float32)[None, None, :], 0.0, 255.0)
-    # Ground normal in nh.soluna world space (+X East = +col, +Y South = +row, +Z Up)
-    nrm = np.stack([-gx * bump, -gy * bump, np.ones_like(gx)], axis=-1).astype(np.float32)
+    # Ground normal in nh.soluna world space: lit.glsl:344-345 samples ix from (uv.x+0.5)
+    # and iy from (0.5-uv.y), so +col is +X and +row is -Y => n = normalize(-dh/dX, -dh/dY, 1) = (-gx, +gy, 1).
+    nrm = np.stack([-gx * bump, gy * bump, np.ones_like(gx)], axis=-1).astype(np.float32)
     nrm /= np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-6)
     return rgb, nrm
