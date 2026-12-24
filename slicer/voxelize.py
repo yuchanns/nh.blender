@@ -42,13 +42,14 @@ EMI_STONE_LAMP = 3 # soft garden stone lantern glow
 @dataclass
 class SliceResult:
     name: str
-    scale: int
+    scale: int         # horizontal voxels per world tile (scale_xy)
+    z_scale: int       # vertical slices per world tile (scale_z)
     width: int         # voxel columns (PNG strip cell width = 2 * width)
     height: int        # voxel rows
     layers: int        # number of Z slices
     ox: float          # anchor X in voxel space (origin -> ox)
     oy: float          # anchor Y in voxel space (origin -> oy)
-    z0: int            # base Z index (world z = (z0 + layer + 0.5) / scale)
+    z0: int            # base Z index (world z = (z0 + layer + 0.5) / z_scale)
     footprint: tuple[float, float]
     strip_rgba: np.ndarray  # (height, width * 2 * layers, 4) uint8
     occ_voxels: int
@@ -88,17 +89,21 @@ def voxelize_mesh(
     scale: int,
     sample_fn: Callable[[np.ndarray, np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]],
     *,
+    z_scale: int | None = None,
     z_min_clip: float | None = None,
     z_max_clip: float | None = None,
     connect_sides: str = "",
-    overlap_voxels: float = 1.6,
-    shell_radius: float = 0.64,
+    overlap_voxels: float = 1.4,
+    shell_radius: float = 0.66,
     joint_darken: float = 0.78,
     crevice_ink_blend: float = 0.0,
     solid_fill_xy: bool = False,
     occ_alpha: int = 255,
 ) -> SliceResult:
-    """Slice a triangle mesh into horizontal layers at `scale` voxels per world tile.
+    """Slice a triangle mesh into horizontal layers at `scale` XY voxels and `z_scale` Z layers per tile.
+
+    When `z_scale < scale`, each Z slab is sub-sampled at `ceil(scale / z_scale)` vertical heights
+    so thin horizontal eaves, window sills, and muntins never slip between layer centers.
 
     sample_fn(pts_world, face_indices, geo_normals) returns:
       rgb: (M, 3) float32 in 0..255
@@ -112,9 +117,11 @@ def voxelize_mesh(
     tris = np.asarray(faces, dtype=np.int32)
     assert len(verts) > 0 and len(tris) > 0, f"Empty mesh: {name}"
 
-    h = 1.0 / float(scale)
+    zs = int(z_scale) if z_scale is not None else int(scale)
+    hx = 1.0 / float(scale)
+    hz = 1.0 / float(zs)
     if connect_sides:
-        verts = extend_connecting_sides(verts, connect_sides, overlap_voxels * h)
+        verts = extend_connecting_sides(verts, connect_sides, overlap_voxels * hx)
 
     # Footprint before padding (for tree_site clearance / culling)
     fp_x = float(np.max(np.abs(verts[:, 0])) * 2.0)
@@ -125,14 +132,14 @@ def voxelize_mesh(
     z_lo = max(float(vmin[2]), z_min_clip) if z_min_clip is not None else float(vmin[2])
     z_hi = min(float(vmax[2]), z_max_clip) if z_max_clip is not None else float(vmax[2])
     if z_hi <= z_lo:
-        z_hi = z_lo + h
+        z_hi = z_lo + hz
 
     ix0 = min(0, math.floor(float(vmin[0]) * scale) - 1)
     ix1 = max(1, math.ceil(float(vmax[0]) * scale) + 1)
     iy0 = min(0, math.floor(float(vmin[1]) * scale) - 1)
     iy1 = max(1, math.ceil(float(vmax[1]) * scale) + 1)
-    iz0 = math.floor(z_lo * scale)
-    iz1 = math.ceil(z_hi * scale)
+    iz0 = math.floor(z_lo * zs)
+    iz1 = math.ceil(z_hi * zs)
 
     W = max(1, ix1 - ix0)
     H = max(1, iy1 - iy0)
@@ -146,8 +153,8 @@ def voxelize_mesh(
     cx1 = np.clip(np.ceil(tmax[:, 0] * scale).astype(np.int32) - ix0 + 1, 0, W)
     cy0 = np.clip(np.floor(tmin[:, 1] * scale).astype(np.int32) - iy0 - 1, 0, H - 1)
     cy1 = np.clip(np.ceil(tmax[:, 1] * scale).astype(np.int32) - iy0 + 1, 0, H)
-    cz0 = np.clip(np.floor(tmin[:, 2] * scale).astype(np.int32) - iz0 - 1, 0, N - 1)
-    cz1 = np.clip(np.ceil(tmax[:, 2] * scale).astype(np.int32) - iz0 + 1, 0, N)
+    cz0 = np.clip(np.floor(tmin[:, 2] * zs).astype(np.int32) - iz0 - 1, 0, N - 1)
+    cz1 = np.clip(np.ceil(tmax[:, 2] * zs).astype(np.int32) - iz0 + 1, 0, N)
 
     cand = np.zeros((N, H, W), dtype=bool)
     for fi in range(len(tris)):
@@ -158,7 +165,10 @@ def voxelize_mesh(
             cand[a0:a1, b0:b1, c0:c1] = True
 
     bvh = BVHTree.FromPolygons([tuple(p) for p in verts], [tuple(t) for t in tris])
-    max_d = shell_radius * h
+    sub_n = max(1, int(math.ceil(hz / hx)))
+    sub_dz = [((sub_n - 0.5 - s) / sub_n - 0.5) * hz for s in range(sub_n)]
+    max_d = shell_radius * max(hx, hz / sub_n)
+    tie_eps = 0.15 * hx
 
     cz_idx, cy_idx, cx_idx = np.where(cand)
     n_cand = len(cz_idx)
@@ -169,9 +179,9 @@ def voxelize_mesh(
     hit_nrm = np.zeros((N, H, W, 3), dtype=np.float32)
 
     if n_cand > 0:
-        wx_arr = (cx_idx.astype(np.float64) + ix0 + 0.5) * h
-        wy_arr = (cy_idx.astype(np.float64) + iy0 + 0.5) * h
-        wz_arr = (cz_idx.astype(np.float64) + iz0 + 0.5) * h
+        wx_arr = (cx_idx.astype(np.float64) + ix0 + 0.5) * hx
+        wy_arr = (cy_idx.astype(np.float64) + iy0 + 0.5) * hx
+        wz_arr = (cz_idx.astype(np.float64) + iz0 + 0.5) * hz
         find_nearest = bvh.find_nearest
 
         out_k = []
@@ -180,16 +190,40 @@ def voxelize_mesh(
         out_f = []
         out_p = []
         out_n = []
-        for idx in range(n_cand):
-            pt = Vector((wx_arr[idx], wy_arr[idx], wz_arr[idx]))
-            loc, nrm, fi, dist = find_nearest(pt, max_d)
-            if fi is not None:
-                out_k.append(int(cz_idx[idx]))
-                out_y.append(int(cy_idx[idx]))
-                out_x.append(int(cx_idx[idx]))
-                out_f.append(fi)
-                out_p.append((loc.x, loc.y, loc.z))
-                out_n.append((nrm.x, nrm.y, nrm.z))
+        if sub_n == 1:
+            for idx in range(n_cand):
+                pt = Vector((wx_arr[idx], wy_arr[idx], wz_arr[idx]))
+                loc, nrm, fi, dist = find_nearest(pt, max_d)
+                if fi is not None:
+                    out_k.append(int(cz_idx[idx]))
+                    out_y.append(int(cy_idx[idx]))
+                    out_x.append(int(cx_idx[idx]))
+                    out_f.append(fi)
+                    out_p.append((loc.x, loc.y, loc.z))
+                    out_n.append((nrm.x, nrm.y, nrm.z))
+        else:
+            for idx in range(n_cand):
+                wx = wx_arr[idx]
+                wy = wy_arr[idx]
+                wz0 = wz_arr[idx]
+                best_fi = None
+                best_dist = 1e9
+                best_loc = None
+                best_nrm = None
+                for dz in sub_dz:
+                    loc, nrm, fi, dist = find_nearest(Vector((wx, wy, wz0 + dz)), max_d)
+                    if fi is not None and dist < best_dist - tie_eps:
+                        best_fi = fi
+                        best_dist = dist
+                        best_loc = loc
+                        best_nrm = nrm
+                if best_fi is not None:
+                    out_k.append(int(cz_idx[idx]))
+                    out_y.append(int(cy_idx[idx]))
+                    out_x.append(int(cx_idx[idx]))
+                    out_f.append(best_fi)
+                    out_p.append((best_loc.x, best_loc.y, best_loc.z))
+                    out_n.append((best_nrm.x, best_nrm.y, best_nrm.z))
 
         if out_f:
             ok = np.asarray(out_k, dtype=np.int32)
@@ -216,11 +250,11 @@ def voxelize_mesh(
             holes = (~sl) & (nb == 4)
             holes[0, :] = holes[-1, :] = holes[:, 0] = holes[:, -1] = False
             if holes.any():
-                hy, hx = np.where(holes)
-                occ[k, hy, hx] = True
-                hit_face[k, hy, hx] = hit_face[k, hy - 1, hx]
-                hit_pt[k, hy, hx] = hit_pt[k, hy - 1, hx]
-                hit_nrm[k, hy, hx] = hit_nrm[k, hy - 1, hx]
+                hole_y, hole_x = np.where(holes)
+                occ[k, hole_y, hole_x] = True
+                hit_face[k, hole_y, hole_x] = hit_face[k, hole_y - 1, hole_x]
+                hit_pt[k, hole_y, hole_x] = hit_pt[k, hole_y - 1, hole_x]
+                hit_nrm[k, hole_y, hole_x] = hit_nrm[k, hole_y - 1, hole_x]
 
     if not occ.any():
         # Fallback: mark single center voxel so empty edge case never crashes
@@ -278,8 +312,8 @@ def voxelize_mesh(
         seam = np.zeros((N, H, W), dtype=bool)
         if connect_sides:
             # Suppress seam darkening within 3 voxels of connecting tile boundary
-            wx_g = (np.arange(W, dtype=np.float32) + ix0 + 0.5) * h
-            wy_g = (np.arange(H, dtype=np.float32) + iy0 + 0.5) * h
+            wx_g = (np.arange(W, dtype=np.float32) + ix0 + 0.5) * hx
+            wy_g = (np.arange(H, dtype=np.float32) + iy0 + 0.5) * hx
             seam_x = np.zeros(W, dtype=bool)
             seam_y = np.zeros(H, dtype=bool)
             if "E" in connect_sides:
@@ -364,6 +398,7 @@ def voxelize_mesh(
     return SliceResult(
         name=name,
         scale=scale,
+        z_scale=zs,
         width=W,
         height=H,
         layers=N,
