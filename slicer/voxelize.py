@@ -369,12 +369,17 @@ def voxelize_mesh(
             seam |= seam_x[None, None, :] | seam_y[None, :, None]
 
         diff_part = np.zeros((N, H, W), dtype=bool)
+        occ_above = np.roll(occ, -1, axis=0)
+        occ_above[-1, :, :] = False
         for ax, sh in ((1, 1), (1, -1), (2, 1), (2, -1), (0, 1)):
             nb_occ = np.roll(occ, sh, axis=ax)
             nb_part = np.roll(part_grid, sh, axis=ax)
             # Clear wrapped boundary slice
             if ax == 0:
                 nb_occ[0, :, :] = False
+                if zs < float(scale) and crevice_ink_blend == 0.0:
+                    # Do not let a different part underneath darken a 1-layer exposed top cap (e.g. roof ridge)
+                    nb_occ &= occ_above
             elif ax == 1:
                 if sh > 0:
                     nb_occ[:, 0, :] = False

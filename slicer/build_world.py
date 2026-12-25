@@ -274,6 +274,7 @@ def slice_foliage(
     z_scale: float = 15.0,
     shell_radius: float = 0.60,
     center_band: float | None = 0.28,
+    full_slab_boughs: tuple[int, ...] = (),
     flags: int = F_TILE | F_LOW_PLANT | F_CUSTOM | F_WIND,
 ) -> tuple[SliceResult, int]:
     """Slice a LeafBuilder (plus optional 3D gnarled tree trunk Geometry) into voxels."""
@@ -302,6 +303,8 @@ def slice_foliage(
             custom_nrm[fi] = (float(cn[0]), float(cn[1]), float(cn[2]))
 
     full_slab = np.isin(leaf_kinds, ["core", "petal", "flower", "blossom", "center", "stem", "twig", "trunk", "cane", "node"])
+    if full_slab_boughs:
+        full_slab |= np.isin(leaf_bough, full_slab_boughs)
     if trunk_geo is not None and len(trunk_geo.faces) > 0:
         t_verts, t_tris, t_parts = triangulate_geo(trunk_geo)
         t_offset = len(leaf_verts)
@@ -676,6 +679,15 @@ def main():
             raise AssertionError(
                 f"Model '{res.name}' ({category}) exceeded layer cap: {res.layers} > {cap}"
             )
+        if res.width * 2 > 4095 or res.height > 4095:
+            raise AssertionError(
+                f"Model '{res.name}' slice size exceeds 12-bit packing: {res.width * 2}x{res.height}"
+            )
+        aspect_q = int(round((res.scale / float(res.z_scale)) * 32.0))
+        if aspect_q < 1 or aspect_q > 255:
+            raise AssertionError(
+                f"Model '{res.name}' aspect out of Q3.5 range: {res.scale}/{res.z_scale}"
+            )
         save_slice_strip(out_dir, res)
         px_area = res.width * 2 * res.height * res.layers
         z_lo = res.z0 / float(res.z_scale)
@@ -790,6 +802,7 @@ def main():
     ):
         fb, _ = builder()
         s_xy, s_z, s_rad, c_band = FLORA_SPEC[gname]
+        fs_boughs = (2,) if gname.startswith("flowers_") else ()
         add(
             slice_foliage(
                 gname,
@@ -798,6 +811,7 @@ def main():
                 z_scale=s_z,
                 shell_radius=s_rad,
                 center_band=c_band,
+                full_slab_boughs=fs_boughs,
                 flags=F_TILE | F_LOW_PLANT | F_STAIR_GVEG | F_CUSTOM | F_WIND,
             ),
             "flora",
