@@ -8,10 +8,12 @@ Run inside Blender:
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import time
 from functools import partial
+from math import pi
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -32,10 +34,9 @@ import build_rocks_blender as brb  # noqa: E402
 import render_v8 as rv8  # noqa: E402
 import scenery  # noqa: E402
 import surfaces_v8 as sv8  # noqa: E402
-import textures as tex  # noqa: E402
 import xian2_build as kit  # noqa: E402
 import xian2_land as land  # noqa: E402
-from render import rp  # noqa: E402
+from render import color, fx, rp  # noqa: E402
 from scenery import d  # noqa: E402
 from voxelize import (  # noqa: E402
     EMI_FLAME,
@@ -76,17 +77,13 @@ CATEGORY_MAX_LAYERS = {
     "arch": 32,
 }
 
-# Decoupled horizontal voxel density (`scale`) and vertical slice density (`z_scale`) per tile.
-# Ratios (`scale / z_scale`) stay <= 3.47 across all 48 models while every connected architecture
-# family shares an exact Z grid and every model strictly satisfies its hard category layer cap:
-#   arch  (<=32): scale_xy=42; z_scale=15 for tall timber facades/corners (29..31L),
-#                 z_scale=20 for plaster facades/corners, doors, walls, stairs & props (1..32L).
-#   rock  (<=16): scale_xy=36; z_scale=23 for all boulders & garden_rock (6..16L).
-#   tree  (<=24): scale_xy=26 (maple/pine/pine_small), 28 (ginkgo), 30 (bamboo);
-#                 z_scale=7.5 (maple 24L), 8.5 (pine 24L), 10 (pine_small 24L, bamboo 23L), 11 (ginkgo 22L).
-#   flora (<=4):  scale_xy=26 (box/jade shrubs), 36 (flowers/grass/fern/herb);
-#                 z_scale=7.5 (box 4L), 8 (jade 4L), 10.5 (flowers_lily 4L), 12 (flowers 4L),
-#                 15 (grass 4L), 20 (grass_small/fern/herb 3..4L).
+# Decoupled horizontal voxel density (`scale`) and vertical slice density (`z_scale`) per tile,
+# applied directly to the unmodified 51f115d Blender models, materials, and ground atlas:
+#   arch  (<=32): scale_xy=42; z_scale=15 for tall timber facades/corners,
+#                 z_scale=20 for plaster facades/corners, doors, walls, stairs & props.
+#   rock  (<=16): scale_xy=36; z_scale=23 for all boulders & garden_rock.
+#   tree  (<=24): scale_xy=26..30; z_scale=7.5..11.0 (slab-clamped canopy, full-slab trunks).
+#   flora (<=4):  scale_xy=26..36; z_scale=7.5..20.0 (slab-clamped leaves, full-slab stems/petals).
 SCALE_ARCH_XY, SCALE_ARCH_Z, SCALE_ARCH_TALL_Z = 42, 20, 15
 SCALE_ROCK_XY, SCALE_ROCK_Z = 36, 23
 TREE_SPEC = {
@@ -196,32 +193,28 @@ def slice_architecture(
 
     def sample_fn(pts: np.ndarray, faces_occ: np.ndarray, geo_nrm: np.ndarray):
         parts = tri_parts[faces_occ]
-        m_names = mat_names[mat_idx_arr[parts]]
-        k_names = kind_arr[parts]
         p_ns = SimpleNamespace(
             pos=pts,
             mat=mat_idx_arr[parts],
-            kind=k_names,
+            kind=kind_arr[parts],
             group=group_arr[parts],
-            material=m_names,
+            material=mat_names[mat_idx_arr[parts]],
             variant=variant,
         )
         rgb = sv8.pigment(p_ns).astype(np.float32)
-        rgb, out_nrm = tex.apply_architecture_textures(pts, geo_nrm, rgb, m_names, k_names, mip=2)
         mat_id = part_mat_id[parts]
         emi = part_emi[parts]
         # Give warm glowing paper lanterns rich warm lantern albedo too
-        lb = k_names == "lightbox"
+        lb = kind_arr[parts] == "lightbox"
         if lb.any():
             rgb[lb] = np.array([152.0, 56.0, 26.0], dtype=np.float32)
-        fl = k_names == "flame"
+        fl = kind_arr[parts] == "flame"
         if fl.any():
             rgb[fl] = np.array([255.0, 178.0, 48.0], dtype=np.float32)
         wt = mat_id == MAT_WATER
         if wt.any():
             rgb[wt] = np.array([48.0, 192.0, 204.0], dtype=np.float32)
-            out_nrm[wt] = geo_nrm[wt]
-        return rgb, mat_id, emi, out_nrm, parts, None
+        return rgb, mat_id, emi, geo_nrm, parts, None
 
     res = voxelize_mesh(
         name,
@@ -235,7 +228,7 @@ def slice_architecture(
         connect_sides=connect_sides,
         solid_fill_xy=solid_fill_xy,
         shell_radius=0.68,
-        joint_darken=0.82,
+        joint_darken=0.78,
     )
     return res, flags
 
@@ -359,10 +352,7 @@ def slice_foliage(
                 material=t_mat_names[t_mat_idx[tp]],
                 variant=0,
             )
-            t_rgb = sv8.pigment(p_ns).astype(np.float32)
-            t_rgb, t_nrm = tex.apply_bark_textures(pts[is_trunk], nrm[is_trunk], t_rgb, mip=2)
-            rgb[is_trunk] = t_rgb
-            nrm[is_trunk] = t_nrm
+            rgb[is_trunk] = sv8.pigment(p_ns).astype(np.float32)
             mat_id[is_trunk] = MAT_WOOD
             part_id[is_trunk] = 10000 + tp
             ink_out[is_trunk] = trunk_ink
@@ -404,14 +394,11 @@ def slice_rock(
     nrm_arr = np.array([(float(n.x), float(n.y), float(n.z)) for n in rb.normals], dtype=np.float32)
 
     def sample_fn(pts: np.ndarray, faces_occ: np.ndarray, geo_nrm: np.ndarray):
-        base_rgb = rgb_arr[faces_occ].copy()
-        base_nrm = nrm_arr[faces_occ].copy()
-        out_rgb, out_nrm = tex.apply_rock_textures(pts, base_nrm, base_rgb, kind_arr[faces_occ], mip=2)
         return (
-            out_rgb,
+            rgb_arr[faces_occ].copy(),
             mat_arr[faces_occ],
             np.zeros(len(faces_occ), dtype=np.uint8),
-            out_nrm,
+            nrm_arr[faces_occ].copy(),
             part_arr[faces_occ],
             ink_arr[faces_occ].copy(),
         )
@@ -426,46 +413,69 @@ def slice_rock(
         z_min_clip=z0,
         shell_radius=0.68,
         joint_darken=1.0,
-        crevice_ink_blend=0.24,
+        crevice_ink_blend=0.30,
         solid_fill_xy=True,
     )
     return res, F_TILE | F_CUSTOM
 
 
+def _periodic_value_noise(u: np.ndarray, v: np.ndarray, period_x: int, period_y: int, seed: int) -> np.ndarray:
+    """Smooth tileable 2D value noise periodic on [0, 1)^2 -> zero seams across tiles."""
+    x = (u % 1.0) * period_x
+    y = (v % 1.0) * period_y
+    x0 = np.floor(x).astype(np.int64) % period_x
+    y0 = np.floor(y).astype(np.int64) % period_y
+    x1 = (x0 + 1) % period_x
+    y1 = (y0 + 1) % period_y
+    fx = x - np.floor(x)
+    fy = y - np.floor(y)
+    fx = fx * fx * (3.0 - 2.0 * fx)
+    fy = fy * fy * (3.0 - 2.0 * fy)
+
+    def h(ix, iy):
+        n = (ix * 374761393 + iy * 668265263 + seed * 1442695041) & 0xFFFFFFFF
+        n = ((n ^ (n >> 13)) * 1274126177) & 0xFFFFFFFF
+        return ((n ^ (n >> 16)) & 0xFFFF).astype(np.float32) / 65535.0
+
+    a = h(x0, y0) * (1.0 - fx) + h(x1, y0) * fx
+    b = h(x0, y1) * (1.0 - fx) + h(x1, y1) * fx
+    return a * (1.0 - fy) + b * fy
+
+
 def render_topdown_corridor(variant: int, size: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Render seamless top-down stepping-stone corridor tile using real PBR earth & flagstone textures."""
+    """Render seamless top-down stepping-stone corridor tile directly from render_v8.corridor."""
     geo = rv8.Geometry(variant)
     with patch.object(d, "mesh", geo.mesh):
         rv8.corridor(geo)
 
     verts, tris, tri_parts = triangulate_geo(geo)
     mat_idx_arr, kind_arr, _ = map(np.asarray, zip(*geo.tags))
+    mat_names = np.array(list(rp.INDEX))
 
     from mathutils.bvhtree import BVHTree
 
     bvh = BVHTree.FromPolygons([tuple(p) for p in verts], [tuple(t) for t in tris])
     down = Vector((0.0, 0.0, -1.0))
 
-    # Seamless PBR compacted earthen path base (shifted slightly per variant while keeping periodic wrap!)
-    shifts = ((0.0, 0.0), (0.37, 0.21), (0.63, 0.54), (0.19, 0.78))
-    rgb, nrm = tex.ground_tile_from_texture(
-        "ground_earth",
-        size,
-        tint=(0.98, 0.94, 0.89),
-        shift=shifts[variant % 4],
-        bump=0.90,
-    )
-    stone_tex, stone_nrm = tex.ground_tile_from_texture(
-        "ground_flagstone",
-        size,
-        tint=(0.90, 0.92, 0.95),
-        shift=shifts[(variant + 2) % 4],
-        bump=1.10,
-    )
+    # Build seamless periodic beaten earth base first
+    yy, xx = np.mgrid[:size, :size]
+    u = (xx + 0.5) / size
+    v = (yy + 0.5) / size
+    n_lo = _periodic_value_noise(u, v, 4, 4, 290 + variant)
+    n_hi = _periodic_value_noise(u, v, 12, 12, 310 + variant)
+    n_mix = 0.64 * n_lo + 0.36 * n_hi
+    trail_pal = np.array([color(c) for c in "986c4c af8057 c49663 cfa670".split()], dtype=np.float32)
+    rgb = trail_pal[np.digitize(n_mix, [0.31, 0.45, 0.66])]
     mat_id = np.full((size, size), MAT_EARTH, dtype=np.uint8)
+    nrm = np.zeros((size, size, 3), dtype=np.float32)
+    nrm[..., 2] = 1.0
+    # Subtle earth micro-relief normal
+    nrm[..., 0] = (n_hi - 0.5) * 0.14
+    nrm[..., 1] = (_periodic_value_noise(u + 0.25, v + 0.25, 12, 12, 330 + variant) - 0.5) * 0.14
 
     # Project Blender stepping stones (z > 0.002) onto top-down grid
     stone_mask = np.zeros((size, size), dtype=bool)
+    stone_part = np.full((size, size), -1, dtype=np.int32)
     for row in range(size):
         wy = (row + 0.5) / size - 0.5  # Blender Y (-0.5..+0.5)
         for col in range(size):
@@ -473,33 +483,33 @@ def render_topdown_corridor(variant: int, size: int) -> tuple[np.ndarray, np.nda
             loc, fn, fi, _ = bvh.ray_cast(Vector((wx, wy, 1.0)), down)
             if fi is not None and loc.z > 0.002:
                 part = int(tri_parts[fi])
-                sw = sv8.PIGMENTS[mat_idx_arr[part]].astype(np.float32)
-                st_mean = tex.bank().get("ground_flagstone").mean_rgb
-                # Blend authentic flagstone texture with subtle per-slab swatch variety
-                st_c = 0.78 * stone_tex[row, col] + 0.22 * np.clip(stone_tex[row, col] / np.maximum(st_mean, 12.0) * sw, 0.0, 255.0)
-                rgb[row, col] = st_c
+                mname = str(mat_names[mat_idx_arr[part]])
+                base_c = sv8.PIGMENTS[mat_idx_arr[part]].copy()
+                # Subtle granite speckle
+                sp = _periodic_value_noise(
+                    np.array([u[row, col]]), np.array([v[row, col]]), 8, 8, 410 + part
+                )[0]
+                if sp > 0.70:
+                    base_c *= np.array([0.945, 0.957, 0.972], dtype=np.float32)
+                rgb[row, col] = base_c
                 mat_id[row, col] = MAT_STONE
-                # Combine Blender slab bevel normal with fine chiseled stone micro-normal
-                bn = np.array([fn.x, -fn.y, abs(fn.z)], dtype=np.float32)
-                nrm[row, col] = bn * 0.65 + stone_nrm[row, col] * 0.35
+                nrm[row, col] = (fn.x, -fn.y, abs(fn.z))
                 stone_mask[row, col] = True
+                stone_part[row, col] = part
 
-    # Soft soil ambient occlusion just outside stepping stones + crisp bevel along stone edge
-    edge_in = np.zeros((size, size), dtype=bool)
-    edge_out = np.zeros((size, size), dtype=bool)
+    # Crisp dark bevel outline around stepping stones
+    edge = np.zeros((size, size), dtype=bool)
     for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
         nb = np.roll(stone_mask, (dy, dx), axis=(0, 1))
-        edge_in |= stone_mask & (~nb)
-        edge_out |= (~stone_mask) & nb
-    rgb[edge_in] *= 0.74
-    rgb[edge_out] *= 0.84
+        edge |= stone_mask & (~nb)
+    rgb[edge] *= 0.68
     nlen = np.linalg.norm(nrm, axis=-1, keepdims=True)
     nrm = nrm / np.maximum(nlen, 1e-6)
     return rgb, mat_id, nrm
 
 
 def build_ground_atlas(out_dir: Path) -> list[str]:
-    """Generate 11 seamless tileable 128x128 top-down ground tiles from real PBR textures with 4px wrapped borders.
+    """Generate 11 seamless tileable 128x128 top-down ground tiles with 4px wrapped borders.
 
     Layout: 11 tiles arranged horizontally. Each tile has TWO adjacent (GROUND_CELL x GROUND_CELL)
     squares: left = (R, G, B, mat_id), right = (enc(nx), enc(ny), enc(nz), 255).
@@ -507,67 +517,112 @@ def build_ground_atlas(out_dir: Path) -> list[str]:
     S = GROUND_TILE_PX
     P = GROUND_PAD
     C = GROUND_CELL
+    yy, xx = np.mgrid[:S, :S]
+    u = (xx + 0.5) / S
+    v = (yy + 0.5) / S
 
     tiles_data: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
 
-    # 1-2. floor_stone_0, floor_stone_1 (Chinese courtyard bluestone flagstones — calm warm-grey so boulders & roofs separate cleanly)
-    rgb_s0, nrm_s0 = tex.ground_tile_from_texture("ground_flagstone", S, tint=(1.04, 1.05, 1.05), shift=(0.0, 0.0), bump=0.45, contrast=0.72)
-    tiles_data.append(("floor_stone_0", rgb_s0, np.full((S, S), MAT_STONE, np.uint8), nrm_s0))
-    rgb_s1, nrm_s1 = tex.ground_tile_from_texture("ground_flagstone", S, tint=(1.08, 1.06, 1.01), shift=(0.5, 0.5), bump=0.45, contrast=0.72)
-    tiles_data.append(("floor_stone_1", rgb_s1, np.full((S, S), MAT_STONE, np.uint8), nrm_s1))
+    def make_flat_nrm(nx_arr, ny_arr):
+        nrm = np.stack([nx_arr, ny_arr, np.ones_like(nx_arr)], axis=-1).astype(np.float32)
+        nrm /= np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-6)
+        return nrm
 
-    # 3. floor_earth (warm compacted courtyard soil)
-    rgb_e, nrm_e = tex.ground_tile_from_texture("ground_earth", S, tint=(1.08, 1.01, 0.92), bump=0.95)
-    tiles_data.append(("floor_earth", rgb_e, np.full((S, S), MAT_EARTH, np.uint8), nrm_e))
+    # 1-2. floor_stone_0, floor_stone_1 (dressed flagstone with subtle N/W bevel seam)
+    for vi, base_name in enumerate(("slate2", "blue")):
+        base_c = sv8.PIGMENTS[rp.INDEX[base_name]].astype(np.float32)
+        rgb = np.broadcast_to(base_c, (S, S, 3)).copy()
+        n1 = _periodic_value_noise(u, v, 6, 6, 101 + vi * 17)
+        n2 = _periodic_value_noise(u, v, 14, 14, 121 + vi * 17)
+        rgb[n1 > 0.70] *= np.array([0.94, 0.955, 0.975], dtype=np.float32)
+        rgb[n2 < 0.22] *= np.array([1.03, 1.03, 1.04], dtype=np.float32)
+        # Subtle mortar seam on N (row 0..1) and W (col 0..1) only -> clean grid without double-width lines
+        seam = (yy <= 1) | (xx <= 1)
+        rgb[seam] *= 0.76
+        nx = np.where(xx == 2, 0.22, np.where(xx == S - 1, -0.18, (n2 - 0.5) * 0.08))
+        ny = np.where(yy == 2, -0.22, np.where(yy == S - 1, 0.18, (n1 - 0.5) * 0.08))
+        tiles_data.append((f"floor_stone_{vi}", rgb, np.full((S, S), MAT_STONE, np.uint8), make_flat_nrm(nx, ny)))
 
-    # 4. floor_timber (3 horizontal E-W planks using rotated stylized timber grain + crisp plank grooves)
-    rgb_w, nrm_w = tex.ground_tile_from_texture("timber_wood", S, rot90=1, bump=0.85)
-    w_mean = tex.bank().get("timber_wood").mean_rgb
+    # 3. floor_earth (warm packed earth, 100% periodic seamless)
+    ne1 = _periodic_value_noise(u, v, 4, 4, 201)
+    ne2 = _periodic_value_noise(u, v, 12, 12, 209)
+    epal = np.array([color(c) for c in "bf8558 c9905e d49960 d99f68".split()], dtype=np.float32)
+    rgb_e = epal[np.digitize(0.64 * ne1 + 0.36 * ne2, [0.31, 0.45, 0.66])]
+    tiles_data.append((
+        "floor_earth",
+        rgb_e,
+        np.full((S, S), MAT_EARTH, np.uint8),
+        make_flat_nrm((ne2 - 0.5) * 0.12, (ne1 - 0.5) * 0.12),
+    ))
+
+    # 4. floor_timber (3 horizontal E-W planks with rich wood grain & subtle seams)
     rgb_t = np.zeros((S, S, 3), dtype=np.float32)
-    nrm_t = np.zeros((S, S, 3), dtype=np.float32)
     plank_mats = ("honey", "sand", "ochre")
     band_h = S / 3.0
     for pi_idx, pm in enumerate(plank_mats):
         r0 = int(round(pi_idx * band_h))
         r1 = int(round((pi_idx + 1) * band_h))
-        sw = sv8.PIGMENTS[rp.INDEX[pm]].astype(np.float32)
-        shifted_rgb = np.roll(rgb_w[r0:r1, :], pi_idx * 41, axis=1)
-        rgb_t[r0:r1, :] = np.clip(shifted_rgb / np.maximum(w_mean[None, None, :], 12.0) * sw[None, None, :], 0.0, 255.0)
-        nrm_t[r0:r1, :] = np.roll(nrm_w[r0:r1, :], pi_idx * 41, axis=1)
+        rgb_t[r0:r1, :] = sv8.PIGMENTS[rp.INDEX[pm]]
+    grain = _periodic_value_noise(u, v, 3, 24, 251)
+    rgb_t[grain > 0.72] *= np.array([0.93, 0.88, 0.88], dtype=np.float32)
+    rgb_t[grain < 0.20] *= np.array([1.03, 1.02, 1.00], dtype=np.float32)
     plank_seam = np.zeros((S, S), dtype=bool)
     for pi_idx in range(3):
         ry = int(round(pi_idx * band_h))
         plank_seam[ry : min(S, ry + 2), :] = True
-        nrm_t[ry, :, 1] = -0.32
-        if ry + 1 < S:
-            nrm_t[ry + 1, :, 1] = 0.32
-    for r0_j, r1_j, cx in (
-        (0, int(round(band_h)), 28),
-        (int(round(band_h)), int(round(2 * band_h)), 88),
-        (int(round(2 * band_h)), S, 54),
-    ):
-        plank_seam[r0_j:r1_j, cx : cx + 2] = True
-        nrm_t[r0_j:r1_j, cx, 0] = 0.32
-        nrm_t[r0_j:r1_j, cx + 1, 0] = -0.32
-    rgb_t[plank_seam] *= 0.68
-    nrm_t /= np.maximum(np.linalg.norm(nrm_t, axis=-1, keepdims=True), 1e-6)
-    tiles_data.append(("floor_timber", rgb_t, np.full((S, S), MAT_WOOD, np.uint8), nrm_t))
+    # Staggered vertical plank end joints
+    plank_seam[0 : int(round(band_h)), 28:30] = True
+    plank_seam[int(round(band_h)) : int(round(2 * band_h)), 88:90] = True
+    plank_seam[int(round(2 * band_h)) : S, 54:56] = True
+    rgb_t[plank_seam] *= 0.72
+    tiles_data.append((
+        "floor_timber",
+        rgb_t,
+        np.full((S, S), MAT_WOOD, np.uint8),
+        make_flat_nrm((grain - 0.5) * 0.06, np.where(plank_seam, -0.20, 0.0)),
+    ))
 
-    # 5-8. corridor_0..3 (textured earthen garden path + Blender 3D flagstone stepping stones)
+    # 5-8. corridor_0..3 (beaten trail + Blender stepping stones)
     for vi in range(4):
         rgb_c, mat_c, nrm_c = render_topdown_corridor(vi, S)
         tiles_data.append((f"corridor_{vi}", rgb_c, mat_c, nrm_c))
 
-    # 9-11. rock_soil, rock_moss, rock_crag (seamless mountain & garden terrain for 4-corner blending)
-    rgb_soil, nrm_soil = tex.ground_tile_from_texture("ground_earth", S, tint=(0.94, 0.85, 0.76), shift=(0.25, 0.35), bump=1.05)
-    tiles_data.append(("rock_soil", rgb_soil, np.full((S, S), MAT_EARTH, np.uint8), nrm_soil))
+    # 9-11. rock_soil, rock_moss, rock_crag (100% periodic seamless mountain ground for 4-corner blending!)
+    # Soil (0): warm mountain loam
+    ns1 = _periodic_value_noise(u, v, 4, 4, 501)
+    ns2 = _periodic_value_noise(u, v, 14, 14, 509)
+    soil_pal = np.array([color(c) for c in "9c6c4a ad7952 ba845b c48e65".split()], dtype=np.float32)
+    rgb_s = soil_pal[np.digitize(0.60 * ns1 + 0.40 * ns2, [0.28, 0.50, 0.74])]
+    tiles_data.append((
+        "rock_soil",
+        rgb_s,
+        np.full((S, S), MAT_EARTH, np.uint8),
+        make_flat_nrm((ns2 - 0.5) * 0.16, (ns1 - 0.5) * 0.16),
+    ))
 
-    rgb_moss, nrm_moss = tex.ground_tile_from_texture("ground_moss", S, tint=(1.12, 1.15, 1.04), bump=0.65, contrast=0.85)
-    tiles_data.append(("rock_moss", rgb_moss, np.full((S, S), MAT_LEAF, np.uint8), nrm_moss))
+    # Moss (1): lush mountain moss-turf
+    nm1 = _periodic_value_noise(u, v, 5, 5, 601)
+    nm2 = _periodic_value_noise(u, v, 16, 16, 613)
+    moss_pal = np.array([color(c) for c in "5d7434 6b8038 728638 7f9440".split()], dtype=np.float32)
+    rgb_m = moss_pal[np.digitize(0.55 * nm1 + 0.45 * nm2, [0.28, 0.52, 0.76])]
+    tiles_data.append((
+        "rock_moss",
+        rgb_m,
+        np.full((S, S), MAT_LEAF, np.uint8),
+        make_flat_nrm((nm2 - 0.5) * 0.22, (nm1 - 0.5) * 0.22),
+    ))
 
-    # Calm darker slate-moss crag ground so sunlit sculpted boulders pop cleanly in figure-ground separation
-    rgb_crag, nrm_crag = tex.ground_tile_from_texture("ground_crag", S, tint=(0.76, 0.83, 0.86), bump=0.42, contrast=0.58)
-    tiles_data.append(("rock_crag", rgb_crag, np.full((S, S), MAT_STONE, np.uint8), nrm_crag))
+    # Crag (2): cool mossy mountain slate ground
+    nc1 = _periodic_value_noise(u, v, 5, 5, 701)
+    nc2 = _periodic_value_noise(u, v, 14, 14, 719)
+    crag_pal = np.array([color(c) for c in "54656e 63737c 657e3c 71808a".split()], dtype=np.float32)
+    rgb_r = crag_pal[np.digitize(0.55 * nc1 + 0.45 * nc2, [0.30, 0.56, 0.74])]
+    tiles_data.append((
+        "rock_crag",
+        rgb_r,
+        np.full((S, S), MAT_STONE, np.uint8),
+        make_flat_nrm((nc2 - 0.5) * 0.24, (nc1 - 0.5) * 0.24),
+    ))
 
     # Pack into single seamless ground.png: width = len(tiles_data) * C * 2, height = C
     n_tiles = len(tiles_data)
