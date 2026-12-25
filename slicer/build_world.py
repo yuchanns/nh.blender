@@ -8,12 +8,10 @@ Run inside Blender:
 
 from __future__ import annotations
 
-import math
 import os
 import sys
 import time
 from functools import partial
-from math import pi
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -37,7 +35,7 @@ import surfaces_v8 as sv8  # noqa: E402
 import textures as tex  # noqa: E402
 import xian2_build as kit  # noqa: E402
 import xian2_land as land  # noqa: E402
-from render import color, fx, rp  # noqa: E402
+from render import rp  # noqa: E402
 from scenery import d  # noqa: E402
 from voxelize import (  # noqa: E402
     EMI_FLAME,
@@ -70,16 +68,46 @@ F_STAIR_GVEG = 64
 F_CUSTOM = 128
 F_WIND = 8192
 
-# Anisotropic category budgets: (scale_xy, scale_z) in voxels/slices per world tile.
-# Ratios are exact multiples of 1/8 (<= 1.75 so 4-tap slice_fs stays <= 1.01 texel/step -> zero sawtooth):
-#   Arch  42/24 = 1.75 -> facade_plaster=32, wall=12, door=39, lamp=27 (avg ~32 for buildings)
-#   Rock  36/24 = 1.50 -> boulders=7..15, garden_rock=18 (centered ~16, shares arch z_scale=24)
-#   Flora 24/16 = 1.50 -> grass/fern/herb/flowers=2..7, shrubs=8..9 (centered ~4)
-#   Tree  21/12 = 1.75 -> ginkgo=25, bamboo=28, pine_small=29, pine=35, maple=39 (watertight trunks)
-SCALE_ARCH_XY, SCALE_ARCH_Z = 42, 24
-SCALE_ROCK_XY, SCALE_ROCK_Z = 36, 24
-SCALE_FLORA_XY, SCALE_FLORA_Z = 24, 16
-SCALE_TREE_XY, SCALE_TREE_Z = 21, 12
+# Hard per-category maximum slice-layer budgets (enforced per model on final trimmed `layers`).
+CATEGORY_MAX_LAYERS = {
+    "flora": 4,
+    "rock": 16,
+    "tree": 24,
+    "arch": 32,
+}
+
+# Decoupled horizontal voxel density (`scale`) and vertical slice density (`z_scale`) per tile.
+# Ratios (`scale / z_scale`) stay <= 3.47 across all 48 models while every connected architecture
+# family shares an exact Z grid and every model strictly satisfies its hard category layer cap:
+#   arch  (<=32): scale_xy=42; z_scale=15 for tall timber facades/corners (29..31L),
+#                 z_scale=20 for plaster facades/corners, doors, walls, stairs & props (1..32L).
+#   rock  (<=16): scale_xy=36; z_scale=23 for all boulders & garden_rock (6..16L).
+#   tree  (<=24): scale_xy=26 (maple/pine/pine_small), 28 (ginkgo), 30 (bamboo);
+#                 z_scale=7.5 (maple 24L), 8.5 (pine 24L), 10 (pine_small 24L, bamboo 23L), 11 (ginkgo 22L).
+#   flora (<=4):  scale_xy=26 (box/jade shrubs), 36 (flowers/grass/fern/herb);
+#                 z_scale=7.5 (box 4L), 8 (jade 4L), 10.5 (flowers_lily 4L), 12 (flowers 4L),
+#                 15 (grass 4L), 20 (grass_small/fern/herb 3..4L).
+SCALE_ARCH_XY, SCALE_ARCH_Z, SCALE_ARCH_TALL_Z = 42, 20, 15
+SCALE_ROCK_XY, SCALE_ROCK_Z = 36, 23
+TREE_SPEC = {
+    "maple": (26, 7.5, 0.64, 0.28),
+    "pine": (26, 8.5, 0.64, 0.28),
+    "pine_small": (26, 10.0, 0.64, 0.28),
+    "ginkgo": (28, 11.0, 0.62, 0.28),
+    "bamboo": (30, 10.0, 0.58, 0.28),
+}
+FLORA_SPEC = {
+    "box": (26, 7.5, 0.60, 0.30),
+    "jade": (26, 8.0, 0.60, 0.32),
+    "flowers_white": (36, 12.0, 0.56, 0.30),
+    "flowers_pink": (36, 12.0, 0.56, 0.30),
+    "flowers_red": (36, 12.0, 0.56, 0.30),
+    "flowers_lily": (36, 10.5, 0.56, 0.30),
+    "grass": (36, 15.0, 0.56, 0.35),
+    "grass_small": (36, 20.0, 0.56, 0.35),
+    "fern": (36, 20.0, 0.58, 0.35),
+    "herb": (36, 20.0, 0.58, 0.35),
+}
 
 GROUND_TILE_PX = 128
 GROUND_PAD = 4
@@ -142,7 +170,7 @@ def slice_architecture(
     scale: int = SCALE_ARCH_XY,
     z_scale: int = SCALE_ARCH_Z,
     variant: int = 0,
-    z_min_clip: float | None = -0.01,
+    z_min_clip: float | None = 0.0,
     z_max_clip: float | None = None,
     connect_sides: str = "",
     solid_fill_xy: bool = True,
@@ -249,9 +277,10 @@ def slice_foliage(
     fb,
     *,
     trunk_geo: rv8.Geometry | None = None,
-    scale: int = SCALE_FLORA_XY,
-    z_scale: int = SCALE_FLORA_Z,
-    shell_radius: float = 0.72,
+    scale: int = 36,
+    z_scale: float = 15.0,
+    shell_radius: float = 0.60,
+    center_band: float | None = 0.28,
     flags: int = F_TILE | F_LOW_PLANT | F_CUSTOM | F_WIND,
 ) -> tuple[SliceResult, int]:
     """Slice a LeafBuilder (plus optional 3D gnarled tree trunk Geometry) into voxels."""
@@ -279,11 +308,13 @@ def slice_foliage(
             has_custom_nrm[fi] = True
             custom_nrm[fi] = (float(cn[0]), float(cn[1]), float(cn[2]))
 
+    full_slab = np.isin(leaf_kinds, ["core", "petal", "flower", "blossom", "center", "stem", "twig", "trunk", "cane", "node"])
     if trunk_geo is not None and len(trunk_geo.faces) > 0:
         t_verts, t_tris, t_parts = triangulate_geo(trunk_geo)
         t_offset = len(leaf_verts)
         verts = np.concatenate([leaf_verts, t_verts], axis=0)
         tris = np.concatenate([leaf_tris, t_tris + t_offset], axis=0)
+        full_slab = np.concatenate([full_slab, np.ones(len(t_tris), dtype=bool)], axis=0)
         t_mat_idx, t_kind_arr, _ = map(np.asarray, zip(*trunk_geo.tags))
         t_mat_names = np.array(list(rp.INDEX))
         t_group_arr = np.asarray(trunk_geo.groups)
@@ -345,11 +376,13 @@ def slice_foliage(
         scale,
         sample_fn,
         z_scale=z_scale,
-        z_min_clip=-0.04,
+        z_min_clip=0.0,
         shell_radius=shell_radius,
         joint_darken=1.0,
         crevice_ink_blend=0.26,
         solid_fill_xy=False,
+        center_band=center_band,
+        full_slab_faces=full_slab,
     )
     return res, flags
 
@@ -390,36 +423,13 @@ def slice_rock(
         scale,
         sample_fn,
         z_scale=z_scale,
-        z_min_clip=z0 - 0.02,
+        z_min_clip=z0,
         shell_radius=0.68,
         joint_darken=1.0,
         crevice_ink_blend=0.24,
         solid_fill_xy=True,
     )
     return res, F_TILE | F_CUSTOM
-
-
-def _periodic_value_noise(u: np.ndarray, v: np.ndarray, period_x: int, period_y: int, seed: int) -> np.ndarray:
-    """Smooth tileable 2D value noise periodic on [0, 1)^2 -> zero seams across tiles."""
-    x = (u % 1.0) * period_x
-    y = (v % 1.0) * period_y
-    x0 = np.floor(x).astype(np.int64) % period_x
-    y0 = np.floor(y).astype(np.int64) % period_y
-    x1 = (x0 + 1) % period_x
-    y1 = (y0 + 1) % period_y
-    fx = x - np.floor(x)
-    fy = y - np.floor(y)
-    fx = fx * fx * (3.0 - 2.0 * fx)
-    fy = fy * fy * (3.0 - 2.0 * fy)
-
-    def h(ix, iy):
-        n = (ix * 374761393 + iy * 668265263 + seed * 1442695041) & 0xFFFFFFFF
-        n = ((n ^ (n >> 13)) * 1274126177) & 0xFFFFFFFF
-        return ((n ^ (n >> 16)) & 0xFFFF).astype(np.float32) / 65535.0
-
-    a = h(x0, y0) * (1.0 - fx) + h(x1, y0) * fx
-    b = h(x0, y1) * (1.0 - fx) + h(x1, y1) * fx
-    return a * (1.0 - fy) + b * fy
 
 
 def render_topdown_corridor(variant: int, size: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -604,95 +614,113 @@ def main():
 
     results: list[tuple[SliceResult, int]] = []
 
-    def add(pair: tuple[SliceResult, int]):
+    def add(pair: tuple[SliceResult, int], category: str):
         res, fl = pair
+        cap = CATEGORY_MAX_LAYERS[category]
+        if res.layers > cap:
+            raise AssertionError(
+                f"Model '{res.name}' ({category}) exceeded layer cap: {res.layers} > {cap}"
+            )
         save_slice_strip(out_dir, res)
         px_area = res.width * 2 * res.height * res.layers
+        z_lo = res.z0 / float(res.z_scale)
+        z_hi = (res.z0 + res.layers) / float(res.z_scale)
         print(
-            f"  [slice] {res.name:18s} xy={res.scale:2d} z={res.z_scale:2d} "
-            f"{res.width:3d}x{res.height:3d}x{res.layers:3d} "
+            f"  [slice] {res.name:18s} cat={category:5s} cap={cap:2d} "
+            f"xy={res.scale:2d} z={res.z_scale:4g} "
+            f"{res.width:3d}x{res.height:3d}x{res.layers:2d} "
             f"anchor=({res.ox:4.1f},{res.oy:4.1f}) z0={res.z0:3d} "
+            f"wz=[{z_lo:+.2f},{z_hi:+.2f}] fp=({res.footprint[0]:.2f},{res.footprint[1]:.2f}) "
             f"occ={res.occ_voxels:6d} area={px_area/1e6:.3f}Mpx",
             flush=True,
         )
         results.append((res, fl))
 
     # 1. Canonical deduplicated walls (4 models replace 11!)
-    add(slice_architecture("wall_straight", partial(rv8.joint, orientation="EW"), connect_sides="EW"))
-    add(slice_architecture("wall_corner", partial(rv8.joint, orientation="ES"), connect_sides="ES"))
-    add(slice_architecture("wall_t", partial(rv8.joint, orientation="SEW"), connect_sides="ESW"))
-    add(slice_architecture("wall_cross", partial(rv8.joint, orientation="NESW"), connect_sides="NESW"))
+    add(slice_architecture("wall_straight", partial(rv8.joint, orientation="EW"), connect_sides="EW"), "arch")
+    add(slice_architecture("wall_corner", partial(rv8.joint, orientation="ES"), connect_sides="ES"), "arch")
+    add(slice_architecture("wall_t", partial(rv8.joint, orientation="SEW"), connect_sides="ESW"), "arch")
+    add(slice_architecture("wall_cross", partial(rv8.joint, orientation="NESW"), connect_sides="NESW"), "arch")
 
     # 2. Canonical deduplicated doors (4 models replace 8!)
     for kind in ("doorway", "open_door", "closed_door", "broken_door"):
-        add(slice_architecture(kind, partial(rv8.gate, kind=kind, axis="EW"), connect_sides="EW", flags=F_TILE | F_GATE))
+        add(slice_architecture(kind, partial(rv8.gate, kind=kind, axis="EW"), connect_sides="EW", flags=F_TILE | F_GATE), "arch")
 
     # 3. Canonical deduplicated room facades, corners, rails, hanging lamps (6 models replace 10!)
-    add(slice_architecture("facade_timber", partial(rv8.facade, axis="EW", timber=True), connect_sides="EW"))
-    add(slice_architecture("facade_plaster", partial(rv8.facade, axis="EW", timber=False), connect_sides="EW"))
-    add(slice_architecture("corner_timber", lambda g: rv8.corner(g, True), connect_sides="ES"))
-    add(slice_architecture("corner_plaster", lambda g: rv8.corner(g, False), connect_sides="ES"))
-    add(slice_architecture("rail", partial(rv8.rail, axis="EW"), connect_sides="EW"))
-    add(slice_architecture("paper_lamp", partial(rv8.lamp, axis="EW")))
+    add(slice_architecture("facade_timber", partial(rv8.facade, axis="EW", timber=True), z_scale=SCALE_ARCH_TALL_Z, connect_sides="EW"), "arch")
+    add(slice_architecture("facade_plaster", partial(rv8.facade, axis="EW", timber=False), connect_sides="EW"), "arch")
+    add(slice_architecture("corner_timber", lambda g: rv8.corner(g, True), z_scale=SCALE_ARCH_TALL_Z, connect_sides="ES"), "arch")
+    add(slice_architecture("corner_plaster", lambda g: rv8.corner(g, False), connect_sides="ES"), "arch")
+    add(slice_architecture("rail", partial(rv8.rail, axis="EW"), connect_sides="EW"), "arch")
+    add(slice_architecture("paper_lamp", partial(rv8.lamp, axis="EW")), "arch")
 
     # 4. Stairs, fountain (complete with lotus), props & ground accents
-    add(slice_architecture("stairs_up", lambda g: scenery.stairs(g, True), z_min_clip=-0.02, flags=F_TILE | F_STAIR_GVEG))
-    add(slice_architecture("stairs_down", rv8.descent, z_min_clip=-0.46, flags=F_TILE | F_STAIR_GVEG))
-    add(slice_architecture("fountain", scenery.spring, z_min_clip=-0.02))
-    add(slice_architecture("apothecary", rv8.cabinet))
-    add(slice_architecture("candle", rv8.candle))
-    add(slice_architecture("stone_lamp", lambda g: land.lantern(g, 0, 0, 0, 0.78)))
-    add(slice_architecture("crate", lambda g: scenery.prop(g, 0)))
-    add(slice_architecture("basket", lambda g: scenery.prop(g, 2)))
+    add(slice_architecture("stairs_up", lambda g: scenery.stairs(g, True), z_min_clip=0.0, flags=F_TILE | F_STAIR_GVEG), "arch")
+    add(slice_architecture("stairs_down", rv8.descent, z_min_clip=-0.46, flags=F_TILE | F_STAIR_GVEG), "arch")
+    add(slice_architecture("fountain", scenery.spring, z_min_clip=0.0), "arch")
+    add(slice_architecture("apothecary", rv8.cabinet), "arch")
+    add(slice_architecture("candle", rv8.candle), "arch")
+    add(slice_architecture("stone_lamp", lambda g: land.lantern(g, 0, 0, 0, 0.78)), "arch")
+    add(slice_architecture("crate", lambda g: scenery.prop(g, 0)), "arch")
+    add(slice_architecture("basket", lambda g: scenery.prop(g, 2)), "arch")
     for mat, sz in (("jade", 1.21), ("clay", 2.22), ("ivory", 1.0), ("lime", 1.26)):
-        add(slice_architecture(f"jar_{mat}", partial(kit.jar, x=0, y=0, z=0, mat=mat, scale=sz)))
-    add(slice_architecture("flagstone", scenery.cracked, z_min_clip=-0.02, flags=F_TILE | F_FLOOR))
-    add(slice_architecture("gravel", partial(rv8.accents, name="gravel"), flags=F_TILE | F_STAIR_GVEG))
-    add(slice_architecture("litter", partial(rv8.accents, name="litter"), flags=F_TILE | F_STAIR_GVEG))
+        add(slice_architecture(f"jar_{mat}", partial(kit.jar, x=0, y=0, z=0, mat=mat, scale=sz)), "arch")
+    add(slice_architecture("flagstone", scenery.cracked, z_min_clip=0.0, flags=F_TILE | F_FLOOR), "arch")
+    add(slice_architecture("gravel", partial(rv8.accents, name="gravel"), flags=F_TILE | F_STAIR_GVEG), "arch")
+    add(slice_architecture("litter", partial(rv8.accents, name="litter"), flags=F_TILE | F_STAIR_GVEG), "arch")
 
     # 5. Canonical deduplicated rocks & boulders (4 models replace 8!)
     for rname in ("boulder_large", "boulder_medium", "boulder_small", "garden_rock"):
-        add(slice_rock(rname, scale=SCALE_ROCK_XY, z_scale=SCALE_ROCK_Z))
+        add(slice_rock(rname, scale=SCALE_ROCK_XY, z_scale=SCALE_ROCK_Z), "rock")
 
     # 6. Trees with full 3D gnarled trunks + sculpted 3D leaf canopies (4 models)
     for tname in ("maple", "pine", "pine_small", "ginkgo"):
         trunk_geo, fb = extract_tree_trunk_and_leaves(tname)
+        s_xy, s_z, s_rad, c_band = TREE_SPEC[tname]
         add(
             slice_foliage(
                 tname,
                 fb,
                 trunk_geo=trunk_geo,
-                scale=SCALE_TREE_XY,
-                z_scale=SCALE_TREE_Z,
-                shell_radius=0.74,
+                scale=s_xy,
+                z_scale=s_z,
+                shell_radius=s_rad,
+                center_band=c_band,
                 flags=F_TILE | F_TREE | F_CUSTOM | F_WIND,
-            )
+            ),
+            "tree",
         )
 
     # 7. Bamboo & shrubs & ground flora (11 models)
     fb_bamboo, _ = baf.build_bamboo_geometry()
+    s_xy, s_z, s_rad, c_band = TREE_SPEC["bamboo"]
     add(
         slice_foliage(
             "bamboo",
             fb_bamboo,
-            scale=SCALE_TREE_XY,
-            z_scale=SCALE_TREE_Z,
-            shell_radius=0.76,
+            scale=s_xy,
+            z_scale=s_z,
+            shell_radius=s_rad,
+            center_band=c_band,
             flags=F_TILE | F_LOW_PLANT | F_CUSTOM | F_WIND,
-        )
+        ),
+        "tree",
     )
 
     for sname, builder in (("box", bfb.build_box_geometry), ("jade", baf.build_jade_geometry)):
         fb, _ = builder()
+        s_xy, s_z, s_rad, c_band = FLORA_SPEC[sname]
         add(
             slice_foliage(
                 sname,
                 fb,
-                scale=SCALE_FLORA_XY,
-                z_scale=SCALE_FLORA_Z,
-                shell_radius=0.72,
+                scale=s_xy,
+                z_scale=s_z,
+                shell_radius=s_rad,
+                center_band=c_band,
                 flags=F_TILE | F_LOW_PLANT | F_CUSTOM | F_WIND,
-            )
+            ),
+            "flora",
         )
 
     for gname, builder in (
@@ -706,15 +734,18 @@ def main():
         ("flowers_lily", partial(baf.build_flower_geometry, "lily")),
     ):
         fb, _ = builder()
+        s_xy, s_z, s_rad, c_band = FLORA_SPEC[gname]
         add(
             slice_foliage(
                 gname,
                 fb,
-                scale=SCALE_FLORA_XY,
-                z_scale=SCALE_FLORA_Z,
-                shell_radius=0.72,
+                scale=s_xy,
+                z_scale=s_z,
+                shell_radius=s_rad,
+                center_band=c_band,
                 flags=F_TILE | F_LOW_PLANT | F_STAIR_GVEG | F_CUSTOM | F_WIND,
-            )
+            ),
+            "flora",
         )
 
     # 8. Seamless top-down ground atlas (11 tiles, 128x128 + 4px wrapped border)
@@ -753,7 +784,7 @@ def main():
             "\t---",
             f"\tname : {res.name}",
             f"\tscale : {res.scale}",
-            f"\tz_scale : {res.z_scale}",
+            f"\tz_scale : {res.z_scale:g}",
             f"\tlayers : {res.layers}",
             f"\tw : {res.width}",
             f"\th : {res.height}",
@@ -771,7 +802,7 @@ def main():
     dt = time.time() - t0
     print(
         f"\nDONE in {dt:.1f}s: {len(results)} slice models + {len(ground_names)} ground tiles, "
-        f"total_slice_area={total_px/1e6:.2f} Mpx (4096^2={4096*4096/1e6:.2f} Mpx/page), "
+        f"total_slice_area={total_px/1e6:.2f} Mpx (3072^2={3072*3072/1e6:.2f} Mpx/page), "
         f"disk={total_bytes/1024:.1f} KiB",
         flush=True,
     )

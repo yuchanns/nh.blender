@@ -43,7 +43,7 @@ EMI_STONE_LAMP = 3 # soft garden stone lantern glow
 class SliceResult:
     name: str
     scale: int         # horizontal voxels per world tile (scale_xy)
-    z_scale: int       # vertical slices per world tile (scale_z)
+    z_scale: float     # vertical slices per world tile (scale_z)
     width: int         # voxel columns (PNG strip cell width = 2 * width)
     height: int        # voxel rows
     layers: int        # number of Z slices
@@ -89,7 +89,7 @@ def voxelize_mesh(
     scale: int,
     sample_fn: Callable[[np.ndarray, np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]],
     *,
-    z_scale: int | None = None,
+    z_scale: float | None = None,
     z_min_clip: float | None = None,
     z_max_clip: float | None = None,
     connect_sides: str = "",
@@ -98,12 +98,16 @@ def voxelize_mesh(
     joint_darken: float = 0.78,
     crevice_ink_blend: float = 0.0,
     solid_fill_xy: bool = False,
-    occ_alpha: int = 255,
+    center_band: float | None = None,
+    full_slab_faces: np.ndarray | None = None,
 ) -> SliceResult:
     """Slice a triangle mesh into horizontal layers at `scale` XY voxels and `z_scale` Z layers per tile.
 
     When `z_scale < scale`, each Z slab is sub-sampled at `ceil(scale / z_scale)` vertical heights
-    so thin horizontal eaves, window sills, and muntins never slip between layer centers.
+    clamped strictly to the current slab `[slab_lo, slab_hi]` so thin horizontal eaves, window sills,
+    and muntins are captured without leaking across adjacent layer boundaries. For organic foliage,
+    `center_band` restricts leaf faces to the central fraction of each slab while `full_slab_faces`
+    (trunks, stems, blossoms) keep full-slab capture so canopies stay rounded rather than barrel-extruded.
 
     sample_fn(pts_world, face_indices, geo_normals) returns:
       rgb: (M, 3) float32 in 0..255
@@ -117,9 +121,9 @@ def voxelize_mesh(
     tris = np.asarray(faces, dtype=np.int32)
     assert len(verts) > 0 and len(tris) > 0, f"Empty mesh: {name}"
 
-    zs = int(z_scale) if z_scale is not None else int(scale)
+    zs = float(z_scale) if z_scale is not None else float(scale)
     hx = 1.0 / float(scale)
-    hz = 1.0 / float(zs)
+    hz = 1.0 / zs
     if connect_sides:
         verts = extend_connecting_sides(verts, connect_sides, overlap_voxels * hx)
 
@@ -145,7 +149,7 @@ def voxelize_mesh(
     H = max(1, iy1 - iy0)
     N = max(1, iz1 - iz0)
 
-    # Build candidate voxel mask from per-triangle AABBs (dilated by 1 voxel)
+    # Build candidate voxel mask from per-triangle AABBs
     tv = verts[tris]  # (Nf, 3, 3)
     tmin = tv.min(axis=1)
     tmax = tv.max(axis=1)
@@ -153,8 +157,9 @@ def voxelize_mesh(
     cx1 = np.clip(np.ceil(tmax[:, 0] * scale).astype(np.int32) - ix0 + 1, 0, W)
     cy0 = np.clip(np.floor(tmin[:, 1] * scale).astype(np.int32) - iy0 - 1, 0, H - 1)
     cy1 = np.clip(np.ceil(tmax[:, 1] * scale).astype(np.int32) - iy0 + 1, 0, H)
-    cz0 = np.clip(np.floor(tmin[:, 2] * zs).astype(np.int32) - iz0 - 1, 0, N - 1)
-    cz1 = np.clip(np.ceil(tmax[:, 2] * zs).astype(np.int32) - iz0 + 1, 0, N)
+    z_pad = 0 if zs < float(scale) else 1
+    cz0 = np.clip(np.floor(tmin[:, 2] * zs).astype(np.int32) - iz0 - z_pad, 0, N - 1)
+    cz1 = np.clip(np.floor(tmax[:, 2] * zs).astype(np.int32) - iz0 + 1 + z_pad, 0, N)
 
     cand = np.zeros((N, H, W), dtype=bool)
     for fi in range(len(tris)):
@@ -169,6 +174,9 @@ def voxelize_mesh(
     sub_dz = [((sub_n - 0.5 - s) / sub_n - 0.5) * hz for s in range(sub_n)]
     max_d = shell_radius * max(hx, hz / sub_n)
     tie_eps = 0.15 * hx
+    slab_eps = 1e-5
+    cb_half = (center_band * hz) if center_band is not None else None
+    fsf = full_slab_faces
 
     cz_idx, cy_idx, cx_idx = np.where(cand)
     n_cand = len(cz_idx)
@@ -201,20 +209,54 @@ def voxelize_mesh(
                     out_f.append(fi)
                     out_p.append((loc.x, loc.y, loc.z))
                     out_n.append((nrm.x, nrm.y, nrm.z))
-        else:
+        elif cb_half is None:
             for idx in range(n_cand):
                 wx = wx_arr[idx]
                 wy = wy_arr[idx]
                 wz0 = wz_arr[idx]
+                slab_lo = wz0 - 0.5 * hz - slab_eps
+                slab_hi = wz0 + 0.5 * hz + slab_eps
                 best_fi = None
                 best_dist = 1e9
                 best_loc = None
                 best_nrm = None
                 for dz in sub_dz:
                     loc, nrm, fi, dist = find_nearest(Vector((wx, wy, wz0 + dz)), max_d)
-                    if fi is not None and dist < best_dist - tie_eps:
+                    if fi is not None and slab_lo <= loc.z <= slab_hi and dist < best_dist - tie_eps:
                         best_fi = fi
                         best_dist = dist
+                        best_loc = loc
+                        best_nrm = nrm
+                if best_fi is not None:
+                    out_k.append(int(cz_idx[idx]))
+                    out_y.append(int(cy_idx[idx]))
+                    out_x.append(int(cx_idx[idx]))
+                    out_f.append(best_fi)
+                    out_p.append((best_loc.x, best_loc.y, best_loc.z))
+                    out_n.append((best_nrm.x, best_nrm.y, best_nrm.z))
+        else:
+            for idx in range(n_cand):
+                wx = wx_arr[idx]
+                wy = wy_arr[idx]
+                wz0 = wz_arr[idx]
+                slab_lo = wz0 - 0.5 * hz - slab_eps
+                slab_hi = wz0 + 0.5 * hz + slab_eps
+                best_fi = None
+                best_score = 1e9
+                best_loc = None
+                best_nrm = None
+                for dz in sub_dz:
+                    loc, nrm, fi, dist = find_nearest(Vector((wx, wy, wz0 + dz)), max_d)
+                    if fi is None or not (slab_lo <= loc.z <= slab_hi):
+                        continue
+                    is_full = (fsf is not None) and bool(fsf[fi])
+                    dz_c = abs(loc.z - wz0)
+                    if not is_full and dz_c > cb_half:
+                        continue
+                    score = dist + (0.0 if is_full else 0.35 * dz_c)
+                    if score < best_score - tie_eps:
+                        best_fi = fi
+                        best_score = score
                         best_loc = loc
                         best_nrm = nrm
                 if best_fi is not None:
