@@ -138,53 +138,48 @@ def bank() -> TextureBank:
     return _BANK
 
 
-def _orthonormal_tb(nrm: np.ndarray, t_hint: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Build tangent T and bitangent B orthogonal to unit normal N."""
-    dot_tn = np.sum(t_hint * nrm, axis=-1, keepdims=True)
-    t = t_hint - dot_tn * nrm
-    t_len = np.linalg.norm(t, axis=-1, keepdims=True)
-    # Fallback when t_hint is parallel to N
-    alt = np.where(np.abs(nrm[..., 0:1]) < 0.8, np.array([1.0, 0.0, 0.0], np.float32), np.array([0.0, 1.0, 0.0], np.float32))
-    alt = alt - np.sum(alt * nrm, axis=-1, keepdims=True) * nrm
-    alt /= np.maximum(np.linalg.norm(alt, axis=-1, keepdims=True), 1e-6)
-    t = np.where(t_len > 1e-4, t / np.maximum(t_len, 1e-6), alt)
-    b = np.cross(nrm, t)
-    b /= np.maximum(np.linalg.norm(b, axis=-1, keepdims=True), 1e-6)
-    return t, b
-
-
 def _perturb_normal(
     nrm: np.ndarray,
-    t_hint: np.ndarray,
+    u_dir: np.ndarray,
+    v_dir: np.ndarray,
     gx: np.ndarray,
     gy: np.ndarray,
     strength: float,
 ) -> np.ndarray:
-    """Perturb geometric unit normal along tangent frame by (-gx, -gy) * strength."""
+    """Perturb geometric unit normal by projecting world-space height gradient
+    (gx * u_dir + gy * v_dir) onto the tangent plane orthogonal to `nrm`."""
     if strength <= 0.0 or len(nrm) == 0:
         return nrm
-    t, b = _orthonormal_tb(nrm, t_hint)
-    out = nrm - (gx * strength)[..., None] * t - (gy * strength)[..., None] * b
+    g_world = gx[..., None] * u_dir + gy[..., None] * v_dir
+    g_tan = g_world - np.sum(g_world * nrm, axis=-1, keepdims=True) * nrm
+    out = nrm - strength * g_tan
     out /= np.maximum(np.linalg.norm(out, axis=-1, keepdims=True), 1e-6)
     return out
 
 
-def _box_uv(pts: np.ndarray, nrm: np.ndarray, su: float, sv: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Axis-aligned box projection (seamless for integer su/sv across 1.0-tile borders)."""
+def _box_uv(pts: np.ndarray, nrm: np.ndarray, su: float, sv: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Axis-aligned box projection (seamless for integer su/sv across 1.0-tile borders).
+
+    Returns (u, v, t_hint, b_hint) where t_hint and b_hint point along increasing u and v in world space.
+    """
     x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
     ax, ay, az = np.abs(nrm[:, 0]), np.abs(nrm[:, 1]), np.abs(nrm[:, 2])
     is_top = az >= np.maximum(ax, ay)
     is_ew = (~is_top) & (ay >= ax)  # facing N/S -> runs along X
 
     u = np.where(is_top, (x + 0.5) * su, np.where(is_ew, (x + 0.5) * su, (y + 0.5) * su))
-    # Flip v downward for wall textures so image top aligns with +Z
+    # Flip v downward for wall textures so image top aligns with +Z (dv/dz < 0 -> b_hint = -Z)
     v = np.where(is_top, (y + 0.5) * sv, (1.0 - z) * sv)
 
     t_hint = np.zeros_like(nrm)
     t_hint[is_top] = (1.0, 0.0, 0.0)
     t_hint[is_ew] = (1.0, 0.0, 0.0)
     t_hint[~is_top & ~is_ew] = (0.0, 1.0, 0.0)
-    return u, v, t_hint
+
+    b_hint = np.zeros_like(nrm)
+    b_hint[is_top] = (0.0, 1.0, 0.0)
+    b_hint[~is_top] = (0.0, 0.0, -1.0)
+    return u, v, t_hint, b_hint
 
 
 def _tint_detail(tex_rgb: np.ndarray, tex_mean: np.ndarray, target_rgb: np.ndarray, contrast: float = 1.0) -> np.ndarray:
@@ -232,6 +227,9 @@ def apply_architecture_textures(
         t_hint = np.zeros_like(rp_nrm)
         t_hint[ew_roof] = (1.0, 0.0, 0.0)
         t_hint[~ew_roof] = (0.0, 1.0, 0.0)
+        b_hint = np.zeros_like(rp_nrm)
+        b_hint[ew_roof] = (0.0, 1.0, 0.0)
+        b_hint[~ew_roof] = (1.0, 0.0, 0.0)
         trgb, gx, gy = tm.sample(u, v, mip=min(mip + 1, 3))
         # Soften pale weathered tile outliers so roof reads as cohesive swept tile rows
         trgb_soft = tm.mean_rgb[None, :] + (trgb - tm.mean_rgb[None, :]) * 0.45
@@ -243,13 +241,13 @@ def apply_architecture_textures(
             np.array([46.0, 58.0, 82.0], np.float32),
         )
         rgb[m_roof] = _tint_detail(trgb_soft, tm.mean_rgb, target_roof, contrast=0.85)
-        out_nrm[m_roof] = _perturb_normal(rp_nrm, t_hint, gx, gy, strength=0.32)
+        out_nrm[m_roof] = _perturb_normal(rp_nrm, t_hint, b_hint, gx, gy, strength=0.32)
 
     # 2. Lime plaster walls (ivory) — aged warm Jiangnan stucco + subtle rising-damp base & eave shadow
     m_plaster = mat_names == "ivory"
     if m_plaster.any():
         tm = tb.get("plaster_wall")
-        u, v, t_hint = _box_uv(pts[m_plaster], nrm[m_plaster], su=1.0, sv=1.0)
+        u, v, t_hint, b_hint = _box_uv(pts[m_plaster], nrm[m_plaster], su=1.0, sv=1.0)
         trgb, gx, gy = tm.sample(u, v, mip=mip)
         # Enhance subtle plaster trowel & hairline crack readability on voxel grid
         trgb = tm.mean_rgb[None, :] + (trgb - tm.mean_rgb[None, :]) * 1.85
@@ -260,7 +258,7 @@ def apply_architecture_textures(
         trgb *= (1.0 - foot[:, None] * np.array([0.13, 0.10, 0.15], np.float32))
         trgb *= (1.0 - eave[:, None] * np.array([0.09, 0.09, 0.08], np.float32))
         rgb[m_plaster] = np.clip(trgb, 0.0, 255.0)
-        out_nrm[m_plaster] = _perturb_normal(nrm[m_plaster], t_hint, gx, gy, strength=1.35)
+        out_nrm[m_plaster] = _perturb_normal(nrm[m_plaster], t_hint, b_hint, gx, gy, strength=1.35)
 
     # 3. Dressed bluestone masonry (slate, slate2, rock, blue, mortar, edge)
     m_stone = (~m_roof) & np.isin(mat_names, ("slate", "slate2", "rock", "blue", "mortar", "edge", "lime"))
@@ -270,7 +268,7 @@ def apply_architecture_textures(
         sp = pts[m_stone]
         sn = nrm[m_stone]
         is_top = np.abs(sn[:, 2]) >= np.maximum(np.abs(sn[:, 0]), np.abs(sn[:, 1]))
-        u, v, t_hint = _box_uv(sp, sn, su=1.0, sv=1.0)
+        u, v, t_hint, b_hint = _box_uv(sp, sn, su=1.0, sv=1.0)
         trgb_w, gx_w, gy_w = tm_wall.sample(u, v, mip=mip)
         # Horizontal coping/ledges use dressed flagstone slabs instead of vertical brick courses
         trgb_c, gx_c, gy_c = tm_cap.sample(u * 0.5, v * 0.5, mip=mip)
@@ -285,7 +283,7 @@ def apply_architecture_textures(
         is_cap = np.isin(m_sub, ("mortar", "edge", "lime"))
         blend_w = np.where(is_cap[:, None], 0.50, 0.76).astype(np.float32)
         rgb[m_stone] = np.clip(trgb * blend_w + tinted * (1.0 - blend_w), 0.0, 255.0)
-        out_nrm[m_stone] = _perturb_normal(sn, t_hint, gx, gy, strength=0.65)
+        out_nrm[m_stone] = _perturb_normal(sn, t_hint, b_hint, gx, gy, strength=0.65)
 
     # 4. Architectural timber (wood, nut, oak, lightwood, honey, sand, ochre)
     m_wood = (~m_roof) & np.isin(mat_names, ("wood", "nut", "oak", "lightwood", "honey", "sand", "ochre"))
@@ -293,23 +291,25 @@ def apply_architecture_textures(
         tm = tb.get("timber_wood")
         wp = pts[m_wood]
         wn = nrm[m_wood]
-        u, v, t_hint = _box_uv(wp, wn, su=2.0, sv=1.0)
+        u, v, t_hint, b_hint = _box_uv(wp, wn, su=2.0, sv=1.0)
         # Top/bottom horizontal faces & horizontal beams near roof eaves get horizontal grain
         is_horiz = (np.abs(wn[:, 2]) > 0.65) | (wp[:, 2] > 0.94) | ((wp[:, 2] > 0.28) & (wp[:, 2] < 0.45) & (kinds[m_wood] == "wall"))
         u_rot = np.where(is_horiz, v * 1.5, u)
         v_rot = np.where(is_horiz, u * 0.5, v)
+        t_eff = np.where(is_horiz[:, None], b_hint, t_hint)
+        b_eff = np.where(is_horiz[:, None], t_hint, b_hint)
         trgb, gx, gy = tm.sample(u_rot, v_rot, mip=mip)
         rgb[m_wood] = _tint_detail(trgb, tm.mean_rgb, base_rgb[m_wood], contrast=1.25)
-        out_nrm[m_wood] = _perturb_normal(wn, t_hint, gx, gy, strength=1.05)
+        out_nrm[m_wood] = _perturb_normal(wn, t_eff, b_eff, gx, gy, strength=1.05)
 
     # 5. Rice-paper window panes (subtle organic parchment weave + warm center glow gradient)
     m_pane = mat_names == "pane"
     if m_pane.any():
         tm = tb.get("plaster_wall")
-        u, v, t_hint = _box_uv(pts[m_pane], nrm[m_pane], su=2.0, sv=2.0)
+        u, v, t_hint, b_hint = _box_uv(pts[m_pane], nrm[m_pane], su=2.0, sv=2.0)
         trgb, gx, gy = tm.sample(u, v, mip=mip)
         rgb[m_pane] = _tint_detail(trgb, tm.mean_rgb, base_rgb[m_pane], contrast=0.75)
-        out_nrm[m_pane] = _perturb_normal(nrm[m_pane], t_hint, gx, gy, strength=0.35)
+        out_nrm[m_pane] = _perturb_normal(nrm[m_pane], t_hint, b_hint, gx, gy, strength=0.35)
 
     return rgb, out_nrm
 
@@ -346,14 +346,16 @@ def apply_rock_textures(
         # Preserve broad chiseled granite planes (base_rgb) with restrained stone texture variation (zero salt-and-pepper)
         tinted = _tint_detail(trgb, tm.mean_rgb, base_rgb[m_rock], contrast=0.52)
         rgb[m_rock] = np.clip(0.22 * trgb + 0.78 * tinted, 0.0, 255.0)
-        gx = gx_yz * w[:, 0] + gx_xz * w[:, 1] + gx_xy * w[:, 2]
-        gy = gy_yz * w[:, 0] + gy_xz * w[:, 1] + gy_xy * w[:, 2]
-        t_hint = np.where(
-            (w[:, 0:1] >= w[:, 1:2]) & (w[:, 0:1] >= w[:, 2:3]),
-            np.array([0.0, 1.0, 0.0], np.float32),
-            np.array([1.0, 0.0, 0.0], np.float32),
-        )
-        out_nrm[m_rock] = _perturb_normal(rn, t_hint, gx, gy, strength=0.30)
+        # Accumulate explicit world-space height gradient across all 3 triplanar projections (dv/dz = -1 on xz/yz)
+        g_world = np.stack([
+            w[:, 1] * gx_xz + w[:, 2] * gx_xy,
+            w[:, 0] * gx_yz + w[:, 2] * gy_xy,
+            -(w[:, 0] * gy_yz + w[:, 1] * gy_xz),
+        ], axis=-1).astype(np.float32)
+        g_tan = g_world - np.sum(g_world * rn, axis=-1, keepdims=True) * rn
+        rn_out = rn - 0.30 * g_tan
+        rn_out /= np.maximum(np.linalg.norm(rn_out, axis=-1, keepdims=True), 1e-6)
+        out_nrm[m_rock] = rn_out
 
     m_moss = kinds == "moss"
     if m_moss.any():
@@ -381,11 +383,13 @@ def apply_bark_textures(
     trgb, gx, gy = tm.sample(u, v, mip=mip)
     # Mix real bark albedo with tree's warm brown/reddish trunk tone
     rgb = np.clip(0.68 * trgb + 0.32 * _tint_detail(trgb, tm.mean_rgb, base_rgb, contrast=1.15), 0.0, 255.0)
-    # Tangential around trunk circumference
-    t_hint = np.stack([-pts[:, 1], pts[:, 0], np.zeros_like(pts[:, 0])], axis=-1)
-    t_len = np.linalg.norm(t_hint, axis=-1, keepdims=True)
-    t_hint = np.where(t_len > 1e-4, t_hint / np.maximum(t_len, 1e-6), np.array([1.0, 0.0, 0.0], np.float32))
-    out_nrm = _perturb_normal(nrm, t_hint, gx, gy, strength=1.40)
+    # Increasing u follows grad(atan2(y,x)/pi + 0.15*z) || (-y, x, 0.15*pi*r^2); increasing v runs along -Z
+    r2 = pts[:, 0] * pts[:, 0] + pts[:, 1] * pts[:, 1]
+    u_dir = np.stack([-pts[:, 1], pts[:, 0], 0.15 * np.pi * r2], axis=-1).astype(np.float32)
+    u_len = np.linalg.norm(u_dir, axis=-1, keepdims=True)
+    u_dir = np.where(u_len > 1e-6, u_dir / np.maximum(u_len, 1e-6), np.array([1.0, 0.0, 0.0], np.float32))
+    v_dir = np.broadcast_to(np.array([0.0, 0.0, -1.0], np.float32), nrm.shape)
+    out_nrm = _perturb_normal(nrm, u_dir, v_dir, gx, gy, strength=1.40)
     return rgb, out_nrm
 
 
